@@ -15,7 +15,7 @@ import gitlab
 from utils import REVIEW_REPLIES, MR_NOT_FOUND_REPLIES, NOBODY_ELIGIBLE_REPLIES
 
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 
 logger = logging.getLogger(__name__)
 gl = gitlab.Gitlab.from_config("satlab", ["python-gitlab.cfg"])
@@ -129,7 +129,7 @@ class ReviewAssignerHandler:
     
     def usage(self) -> str:
          return """
-            ReviewBot v2.0.
+            ReviewBot v3.0.
             I help with merge request reviews. Automatically synced with Gitlab.
 
             • **@ReviewBot assign <link|id>** - picks two random reviewers for **link**
@@ -291,7 +291,7 @@ class ReviewAssignerHandler:
             #     exclude.add(message["sender_id"])
             mr_summary = next(x for x in mr_list_all if x.iid == mr_id)
             project = gl.projects.get(mr_summary.project_id, lazy=True)
-            mr = project.mergerequests.get(mr_summary.iid, lazy=True)
+            mr = project.mergerequests.get(mr_summary.iid)
 
             include = set()
             for tag, r in special_members.items():
@@ -407,7 +407,7 @@ class ReviewAssignerHandler:
         original_note_ids = note_ids.copy()
         for e in some_open_mrs:
             project = gl.projects.get(e.project_id, lazy=True)
-            mr = project.mergerequests.get(e.iid, lazy=True)
+            mr = project.mergerequests.get(e.iid)
             assign_note = self._find_assignment_note(mr, note_ids)
 
             if assign_note is None:
