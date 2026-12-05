@@ -18,6 +18,8 @@ __version__ = "2.0.0"
 
 logger = logging.getLogger(__name__)
 gl = gitlab.Gitlab.from_config("satlab", ["python-gitlab.cfg"])
+gl.auth()
+BOT_GITLAB_ID = gl.user.id
 cfg_path = os.environ.get(
             "REVIEWERS_FILE",
             os.path.join(os.path.dirname(__file__), "reviewers.json"),
@@ -381,10 +383,26 @@ class ReviewAssignerHandler:
         client = bot_handler._client
         lines = ["**Active Merge Requests**", ""]
         for e in some_open_mrs:
-            assigned = e.reviewers
-            names = []
-            for user in assigned:
-                    names.append(user["name"])
+            
+            mr_notes = e.notes.list(get_all=True, activity_filter="only_comments")
+            print(mr_notes)
+
+            note_body_prefix = 'ReviewBot: assigned '
+            assign_note = None
+
+            for note in mr_notes:
+                if note.author["id"] == BOT_GITLAB_ID and note.body.startswith(note_body_prefix):
+                    assign_note = note
+                    break
+
+            if assign_note is None or len(assign_note.body[len(note_body_prefix):].split()) == 0:
+                assigned = e.reviewers
+                names = []
+                for user in assigned:
+                        names.append(user["name"])
+            else:
+                names = assign_note.body[len(note_body_prefix):].split(",")
+
             name_str = ", ".join(names) if names else "(no reviewers)"
             lines.append(f"- [{e.title}]({e.web_url}): {name_str}")
 
@@ -393,6 +411,25 @@ class ReviewAssignerHandler:
     def update_mr_reviewers(self, mr, reviewers: List[str]):
         pr = gl.projects.get(mr.project_id, lazy=True)
         editable_mr = pr.mergerequests.get(mr.iid, lazy=True)
+
+        mr_notes = editable_mr.notes.list(get_all=True, activity_filter="only_comments")
+        print(mr_notes)
+
+        note_body_prefix = 'ReviewBot: assigned '
+        note_body = note_body_prefix + ",".join(reviewers)
+
+        assign_note = None
+
+        for note in mr_notes:
+            if note.author["id"] == BOT_GITLAB_ID and note.body.startswith(note_body_prefix):
+                assign_note = note
+
+        if assign_note is None:
+            assign_note = mr.notes.create({'body': note_body})
+        else:
+            assign_note.body = note_body
+            assign_note.save()
+
         reviewer_ids = []
         # TODO: cache ids
         for name in reviewers:
