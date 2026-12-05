@@ -204,8 +204,6 @@ class ReviewAssignerHandler:
         stream_name = message.get("display_recipient")
         self._load_config(stream_name)
 
-        mr_list_all = self._gitlab_get_mr_list(True)
-
         # # ---------- REVIEW CONFIRMATION ----------
         if cmd == "reviewed":
         #     parent_id = message.get("reply_to")
@@ -216,6 +214,9 @@ class ReviewAssignerHandler:
 
             mr_title = content_data[1]
             mr_id = mr_title.split("/")[-1]
+
+            mr_list_all = self._gitlab_get_mr_list(True)
+
             mr_ids_all =  [str(mr.iid) for mr in mr_list_all]
 
             if mr_id in mr_ids_all:
@@ -269,6 +270,9 @@ class ReviewAssignerHandler:
             except Exception as e:
                 bot_handler.send_reply(message, secrets.choice(MR_NOT_FOUND_REPLIES))
                 return
+
+            mr_list_all = self._gitlab_get_mr_list(True)
+
             mr_ids_all =  [mr.iid for mr in mr_list_all]
             if mr_id not in mr_ids_all:
                 bot_handler.send_reply(message, secrets.choice(MR_NOT_FOUND_REPLIES))
@@ -314,7 +318,10 @@ class ReviewAssignerHandler:
             ps = secrets.choice(REVIEW_REPLIES)
             reply = f"Reviewers for [{mr.title}]({mr.web_url}): {mentions}\n*{ps}*"
 
-            self.update_mr_reviewers(mr, names)
+            notes = mr.notes.list(get_all=True, activity_filter="only_comments")
+
+
+            self.update_mr_reviewers(mr, names, notes)
 
             resp = bot_handler.send_reply(message, reply)
             return
@@ -412,11 +419,10 @@ class ReviewAssignerHandler:
 
         bot_handler.send_reply(message, "\n".join(lines))
 
-    def update_mr_reviewers(self, mr, reviewers: List[str]):
+    def update_mr_reviewers(self, mr, reviewers: List[str], mr_notes):
         pr = gl.projects.get(mr.project_id, lazy=True)
         editable_mr = pr.mergerequests.get(mr.iid, lazy=True)
 
-        mr_notes = editable_mr.notes.list(get_all=True, activity_filter="only_comments")
         print(mr_notes)
 
         note_body_prefix = 'ReviewBot: assigned '
