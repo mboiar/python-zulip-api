@@ -34,6 +34,7 @@ class ReviewAssignerHandler:
     
     group = None
     reviewer_names = None
+    special_reviewers = None
 
     def _load_config(self, stream_name):
         try:
@@ -63,6 +64,7 @@ class ReviewAssignerHandler:
 
         if reviewer_data is not None:
             self.reviewer_names = reviewer_data.get("members")
+            self.special_reviewers = reviewer_data.get("tags")
             self.group = gl.groups.get(reviewer_data.get("gitlab_group_id"), lazy=True)
 
 
@@ -187,13 +189,27 @@ class ReviewAssignerHandler:
             return None
 
         print(reviewer_names)
-        return [usr for usr in all_members if usr["full_name"] in reviewer_names]
 
-    def _pick_two(self, members: List[Dict], exclude: Set[int]) -> List[int]:
+        special_reviewers = {tag:[usr["user_id"] for usr in all_members if usr["full_name"] in r] for tag,r in self.special_reviewers.items()}
+        return [usr for usr in all_members if usr["full_name"] in reviewer_names], special_reviewers
+
+    def _pick_two(self, members: List[Dict], exclude: Set[int], include: Set[int]) -> List[int]:
         candidates = [p for p in members if (p["user_id"] not in exclude)]
-        if len(candidates) < 2:
-            return candidates
-        return random.sample(candidates, 2)
+
+        if not include:
+            if len(candidates) < 2:
+                return candidates
+            return random.sample(candidates, 2)
+
+        required = [member for member in candidates if member["user_id"] in include]
+        if not required:
+            return []
+
+        first = random.choice(required)
+        remaining = [
+            member for member in candidates if member["user_id"] != first["user_id"]
+        ]
+        return [first, *random.sample(remaining, min(1, len(remaining)))]
 
     def handle_message(
         self, message: Dict[str, Any], bot_handler: AbstractBotHandler
@@ -218,11 +234,7 @@ class ReviewAssignerHandler:
         if not self._bot_full_name:
             bot_handler.send_reply(message, "I cannot identify myself - please check the logs.")
             return
-                
-        if os.path.exists("active_assignments.json"):
-            with open("active_assignments.json") as fh:
-                self.active_assignments = json.load(fh)
-
+        
         stream_name = message.get("display_recipient")
         self._load_config(stream_name)
 
@@ -264,7 +276,7 @@ class ReviewAssignerHandler:
                 return
 
             # Fetch subscribers of this stream
-            members = self._get_reviewers(client, stream_name, requested_reviewers)
+            members, special_members = self._get_reviewers(client, stream_name, requested_reviewers)
             if not members:
                 bot_handler.send_reply(
                     message,
@@ -279,11 +291,17 @@ class ReviewAssignerHandler:
             mr_summary = next(x for x in mr_list_all if x.iid == mr_id)
             project = gl.projects.get(mr_summary.project_id, lazy=True)
             mr = project.mergerequests.get(mr_summary.iid)
-            zulip_author = next((x for x in members if x["full_name"] ==mr.author["name"]), None)
+
+            include = set()
+            for tag, r in special_members.items():
+                if tag in mr.labels:
+                    include.update(r)
+        
+            zulip_author = next((x for x in members if x["full_name"] == mr.author["name"]), None)
             if zulip_author is not None:
                 exclude.add(zulip_author["user_id"])
                 
-            chosen = self._pick_two(members, exclude)
+            chosen = self._pick_two(members, exclude, include)
             if not chosen:
                 bot_handler.send_reply(message, secrets.choice(NOBODY_ELIGIBLE_REPLIES))
                 return
@@ -333,26 +351,6 @@ class ReviewAssignerHandler:
             prefix = medals[rank-1] if rank <= 3 else f"{rank}."
             leaderboard_lines.append(f"{prefix} **{name}** - {count} review{'s' if count != 1 else ''}")
         bot_handler.send_reply(message, "\n".join(leaderboard_lines))
-
-    def get_active_merge_requests(self) -> List[Dict[str, Any]]:
-        """Return a list of active merge request entries from in-memory cache or file.
-
-        Each entry is a dict with keys: `mr_title`, `assigned`, `stream`, `topic`, `reviewed_by`.
-        """
-        if os.path.exists("active_assignments.json"):
-            try:
-                with open("active_assignments.json", "r", encoding="utf-8") as fh:
-                    self.active_assignments = json.load(fh)
-            except Exception:
-                logger.exception("Failed to load active assignments from file")
-
-        entries: List[Dict[str, Any]] = []
-        for mr_title, data in self.active_assignments.items():
-            entry = {"mr_title": mr_title}
-            if isinstance(data, dict):
-                entry.update(data)
-            entries.append(entry)
-        return entries
 
     def send_active_merge_requests(self, message, bot_handler, result_count: int = 5) -> None:
         """Send a human-readable list of active merge requests as a reply to `message`."""
