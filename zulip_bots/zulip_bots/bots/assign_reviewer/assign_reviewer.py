@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime
 import re
+from datetime import datetime, timedelta, timezone
 
 import zulip
 from zulip_bots.lib import AbstractBotHandler
@@ -66,28 +67,56 @@ class ReviewAssignerHandler:
 
 
     def _get_review_counts(self, bot_handler) -> Dict[int, int]:
-            """Retrieve review counts from persistent storage."""
-            try:
-                data = bot_handler.storage.get("review_counts")
-            except KeyError:
-                return {}
-            
-            return json.loads(data)
+        now = datetime.now(timezone.utc)
+        month_end = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        month_start = (month_end - timedelta(days=1)).replace(day=1)
 
-    def _save_review_counts(self, bot_handler, counts: Dict[int, int]) -> None:
-        data = json.dumps(counts)
-        bot_handler.storage.put("review_counts", data)
-    
-    def _get_last_reset_date(self, bot_handler) -> str:
-            """Retrieve last reset date from persistent storage."""
-            try:
-                data = bot_handler.storage.get("last_reset_date")
-            except KeyError:
-                return "01-1970"
-            return data
+        members_response = bot_handler._client.get_members()
+        if members_response["result"] != "success":
+            raise RuntimeError(
+                f"Failed to get Zulip members: {members_response.get('msg')}"
+            )
 
-    def _save_last_reset_date(self, bot_handler, date: str) -> None:
-        bot_handler.storage.put("last_reset_date", date)
+        users_by_name: Dict[str, List[int]] = {}
+        for member in members_response["members"]:
+            key = member["full_name"].casefold()
+            users_by_name.setdefault(key, []).append(member["user_id"])
+
+        counts: Dict[int, int] = {}
+        merge_requests = self.group.mergerequests.list(
+            state="all", scope="all", get_all=True
+        )
+
+        for summary in merge_requests:
+            project = gl.projects.get(summary.project_id, lazy=True)
+            mr = project.mergerequests.get(summary.iid, lazy=True)
+            approval_state = mr.approvals.get()
+
+            for approval in approval_state.approved_by:
+                approved_at_value = approval.get("approved_at")
+                if not approved_at_value:
+                    logger.warning("Approval on MR %s has no approved_at timestamp", mr.iid)
+                    continue
+
+                approved_at = datetime.fromisoformat(
+                    approved_at_value.replace("Z", "+00:00")
+                )
+                if not month_start <= approved_at < month_end:
+                    continue
+
+                name = approval["user"]["name"].casefold()
+                matching_ids = users_by_name.get(name, [])
+                if len(matching_ids) != 1:
+                    logger.warning(
+                        "Could not uniquely map GitLab approver %r to a Zulip user",
+                        approval["user"]["name"],
+                    )
+                    continue
+
+                zulip_user_id = matching_ids[0]
+                counts[zulip_user_id] = counts.get(zulip_user_id, 0) + 1
+
+        return counts
 
     def _gitlab_get_mr_list(self, return_open: bool, result_count: int=None):
         if result_count is None:
@@ -102,8 +131,7 @@ class ReviewAssignerHandler:
 
             • **@ReviewBot assign <link|id>** - picks two random reviewers for **link**
             • **@ReviewBot assign <link|id> @**<username1>** ...** - assigns reviewers for **link**
-            • **@ReviewBot reviewed <link|id>** - lets me know that you reviewed **link**
-            • **@ReviewBot leaderboard** - shows top reviewers (resets every month)
+            • **@ReviewBot leaderboard** - shows top reviewers from the last month
             • **@ReviewBot list** - lists active merge requests
             • **@ReviewBot list n** - lists **n** most recent active merge requests
                                             """
@@ -184,12 +212,6 @@ class ReviewAssignerHandler:
         content_data = content.split(maxsplit=1)
         cmd = content_data[0].lower()
         client = bot_handler._client
-        last_reset_date = self._get_last_reset_date(bot_handler)
-        cur_date = datetime.now().strftime("%m-%Y")
-
-        if cur_date != last_reset_date:
-            self._save_review_counts(bot_handler, {})
-            self._save_last_reset_date(bot_handler, cur_date)
 
         # Make sure we know who we are
         self._init_identity(bot_handler)
@@ -203,53 +225,6 @@ class ReviewAssignerHandler:
 
         stream_name = message.get("display_recipient")
         self._load_config(stream_name)
-
-        # # ---------- REVIEW CONFIRMATION ----------
-        if cmd == "reviewed":
-        #     parent_id = message.get("reply_to")
-            if len(content_data) != 2:
-                bot_handler.send_reply(message, "Please provide a merge request link. Example:\n"
-                                            "`@**ReviewAssigner** reviewed <link>`")
-                return
-
-            mr_title = content_data[1]
-            mr_id = mr_title.split("/")[-1]
-
-            mr_list_all = self._gitlab_get_mr_list(True)
-
-            mr_ids_all =  [str(mr.iid) for mr in mr_list_all]
-
-            if mr_id in mr_ids_all:
-                sender_id = message.get("sender_id")
-                if sender_id:
-                    counts = self._get_review_counts(bot_handler)
-                    counts[str(sender_id)] = counts.get(str(sender_id), 0) + 1
-                    self._save_review_counts(bot_handler, counts)
-
-                    try:
-                        user = client.get_user_by_id(sender_id)
-                        name = user["user"]["full_name"] if user["result"] == "success" else f"User {sender_id}"
-                    except Exception:
-                        name = f"User {sender_id}"
-
-                    try:
-                        mr = next(x for x in mr_list_all if x.iid == mr_id)
-                        title = mr.title
-                        url = mr.web_url
-                    except Exception as e:
-                        title = mr_title
-                        url = ""
-
-                    bot_handler.send_reply(
-                        message,
-                        f"✅ Thanks @**{name}** for reviewing [{title}]({url})! "
-                        f"(You now have {counts[str(sender_id)]} review{'s' if counts[str(sender_id)] != 1 else ''})"
-                    )
-                else:
-                    bot_handler.send_reply(message, "Could not identify you, sorry")
-            else:
-                bot_handler.send_reply(message, secrets.choice(MR_NOT_FOUND_REPLIES))
-            return
 
         # ---------- LEADERBOARD ----------
         if cmd == "leaderboard":
@@ -357,8 +332,6 @@ class ReviewAssignerHandler:
                 name = f"User {user_id}"
             prefix = medals[rank-1] if rank <= 3 else f"{rank}."
             leaderboard_lines.append(f"{prefix} **{name}** - {count} review{'s' if count != 1 else ''}")
-        leaderboard_lines.append("")
-        leaderboard_lines.append("Reply `reviewed` to an assignment to count your review.")
         bot_handler.send_reply(message, "\n".join(leaderboard_lines))
 
     def get_active_merge_requests(self) -> List[Dict[str, Any]]:
