@@ -386,8 +386,9 @@ class ReviewAssignerHandler:
         client = bot_handler._client
         lines = ["**Active Merge Requests**", ""]
         for e in some_open_mrs:
-            
-            mr_notes = e.notes.list(get_all=True, activity_filter="only_comments")
+            project = gl.projects.get(e.project_id, lazy=True)
+            mr = project.mergerequests.get(e.iid)
+            mr_notes = mr.notes.list(get_all=True, activity_filter="only_comments")
             print(mr_notes)
 
             note_body_prefix = 'ReviewBot: assigned '
