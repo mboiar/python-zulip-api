@@ -297,9 +297,12 @@ class ReviewAssignerHandler:
             exclude = {self._bot_user_id} if self._bot_user_id is not None else set()
             # if message.get("sender_id") and message["sender_id"] != self._bot_user_id:
             #     exclude.add(message["sender_id"])
-            mr = next(x for x in mr_list_all if x.iid == mr_id)
-            exclude.add(mr.author_id)
-            
+            mr_summary = next(x for x in mr_list_all if x.iid == mr_id)
+            project = gl.projects.get(mr_summary.project_id, lazy=True)
+            mr = project.mergerequests.get(mr_summary.iid)
+            zulip_author = next((x for x in members if x["full_name"] ==mr.author["name"]), None)
+            if zulip_author is not None:
+                exclude.add(zulip_author["user_id"])
                 
             chosen = self._pick_two(members, exclude)
             if not chosen:
