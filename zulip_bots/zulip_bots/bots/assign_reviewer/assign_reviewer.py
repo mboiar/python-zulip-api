@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 gl = gitlab.Gitlab.from_config("satlab", ["python-gitlab.cfg"])
 gl.auth()
 BOT_GITLAB_ID = gl.user.id
+ASSIGNMENT_NOTE_IDS_KEY = "assign_reviewer_note_ids"
 cfg_path = os.environ.get(
             "REVIEWERS_FILE",
             os.path.join(os.path.dirname(__file__), "reviewers.json"),
@@ -188,7 +189,7 @@ class ReviewAssignerHandler:
             logger.exception("Exception fetching stream subscribers")
             return None
 
-        print(reviewer_names)
+        logger.debug(reviewer_names)
 
         special_reviewers = {tag:[usr["user_id"] for usr in all_members if usr["full_name"] in r] for tag,r in self.special_reviewers.items()}
         return [usr for usr in all_members if usr["full_name"] in reviewer_names], special_reviewers
@@ -290,7 +291,7 @@ class ReviewAssignerHandler:
             #     exclude.add(message["sender_id"])
             mr_summary = next(x for x in mr_list_all if x.iid == mr_id)
             project = gl.projects.get(mr_summary.project_id, lazy=True)
-            mr = project.mergerequests.get(mr_summary.iid)
+            mr = project.mergerequests.get(mr_summary.iid, lazy=True)
 
             include = set()
             for tag, r in special_members.items():
@@ -311,10 +312,7 @@ class ReviewAssignerHandler:
             ps = secrets.choice(REVIEW_REPLIES)
             reply = f"Reviewers for [{mr.title}]({mr.web_url}): {mentions}\n*{ps}*"
 
-            notes = mr.notes.list(get_all=True, activity_filter="only_comments")
-
-
-            self.update_mr_reviewers(mr, names, notes)
+            self.update_mr_reviewers(mr, names, bot_handler)
 
             resp = bot_handler.send_reply(message, reply)
             return
@@ -323,8 +321,8 @@ class ReviewAssignerHandler:
             result_count = None
             if len(content_data) > 1 and content_data[1].isdigit():
                 result_count = content_data[1]
-                print(result_count)
-            print(result_count)
+                logger.debug(result_count)
+            logger.debug(result_count)
             self.send_active_merge_requests(message, bot_handler, result_count)
             return
 
@@ -352,6 +350,49 @@ class ReviewAssignerHandler:
             leaderboard_lines.append(f"{prefix} **{name}** - {count} review{'s' if count != 1 else ''}")
         bot_handler.send_reply(message, "\n".join(leaderboard_lines))
 
+    def _get_assignment_note_ids(self, bot_handler) -> Dict[str, Optional[int]]:
+        try:
+            note_ids = bot_handler.storage.get(ASSIGNMENT_NOTE_IDS_KEY)
+        except KeyError:
+            return {}
+        if not isinstance(note_ids, dict):
+            raise TypeError("Assignment note ID cache must be a dictionary")
+        return note_ids
+
+    def _find_assignment_note(
+        self, mr, note_ids: Dict[str, Optional[int]]
+    ) -> Optional[Any]:
+        cache_key = f"{mr.project_id}:{mr.iid}"
+        note_body_prefix = "ReviewBot: assigned "
+
+        if cache_key in note_ids:
+            note_id = note_ids[cache_key]
+            if note_id is None:
+                return None
+            try:
+                note = mr.notes.get(note_id)
+            except gitlab.exceptions.GitlabGetError as error:
+                if error.response_code != 404:
+                    raise
+            else:
+                if (
+                    note.author["id"] == BOT_GITLAB_ID
+                    and note.body.startswith(note_body_prefix)
+                ):
+                    return note
+            note_ids.pop(cache_key, None)
+
+        assign_note = None
+        for note in mr.notes.list(get_all=True, activity_filter="only_comments"):
+            if (
+                note.author["id"] == BOT_GITLAB_ID
+                and note.body.startswith(note_body_prefix)
+            ):
+                assign_note = note
+
+        note_ids[cache_key] = assign_note.id if assign_note is not None else None
+        return assign_note
+
     def send_active_merge_requests(self, message, bot_handler, result_count: int = 5) -> None:
         """Send a human-readable list of active merge requests as a reply to `message`."""
 
@@ -361,52 +402,43 @@ class ReviewAssignerHandler:
             bot_handler.send_reply(message, "No active merge requests.")
             return
 
-        client = bot_handler._client
         lines = ["**Active Merge Requests**", ""]
+        note_ids = self._get_assignment_note_ids(bot_handler)
+        original_note_ids = note_ids.copy()
         for e in some_open_mrs:
             project = gl.projects.get(e.project_id, lazy=True)
-            mr = project.mergerequests.get(e.iid)
-            mr_notes = mr.notes.list(get_all=True, activity_filter="only_comments")
-            print(mr_notes)
+            mr = project.mergerequests.get(e.iid, lazy=True)
+            assign_note = self._find_assignment_note(mr, note_ids)
 
-            note_body_prefix = 'ReviewBot: assigned '
-            assign_note = None
-
-            for note in mr_notes:
-                if note.author["id"] == BOT_GITLAB_ID and note.body.startswith(note_body_prefix):
-                    assign_note = note
-                    break
-
-            if assign_note is None or len(assign_note.body[len(note_body_prefix):].split()) == 0:
+            if assign_note is None:
                 assigned = e.reviewers
                 names = []
                 for user in assigned:
                         names.append(user["name"])
             else:
-                names = assign_note.body[len(note_body_prefix):].split(",")
+                names = assign_note.body[len("ReviewBot: assigned "):].split(",")
 
             name_str = ", ".join(names) if names else "(no reviewers)"
             lines.append(f"- [{e.title}]({e.web_url}): {name_str}")
 
+        if note_ids != original_note_ids:
+            bot_handler.storage.put(ASSIGNMENT_NOTE_IDS_KEY, note_ids)
+
         bot_handler.send_reply(message, "\n".join(lines))
 
-    def update_mr_reviewers(self, mr, reviewers: List[str], mr_notes):
+    def update_mr_reviewers(self, mr, reviewers: List[str], bot_handler):
         pr = gl.projects.get(mr.project_id, lazy=True)
         editable_mr = pr.mergerequests.get(mr.iid, lazy=True)
 
-        print(mr_notes)
-
         note_body_prefix = 'ReviewBot: assigned '
         note_body = note_body_prefix + ",".join(reviewers)
-
-        assign_note = None
-
-        for note in mr_notes:
-            if note.author["id"] == BOT_GITLAB_ID and note.body.startswith(note_body_prefix):
-                assign_note = note
+        note_ids = self._get_assignment_note_ids(bot_handler)
+        original_note_ids = note_ids.copy()
+        assign_note = self._find_assignment_note(mr, note_ids)
 
         if assign_note is None:
             assign_note = mr.notes.create({'body': note_body})
+            note_ids[f"{mr.project_id}:{mr.iid}"] = assign_note.id
         else:
             assign_note.body = note_body
             assign_note.save()
@@ -416,8 +448,10 @@ class ReviewAssignerHandler:
         for name in reviewers:
             reviewer_ids.append(gl.users.list(search=name, get_all=True)[0].id)
         editable_mr.reviewer_ids = reviewer_ids
-        print(reviewer_ids,reviewers)
+        logger.debug(reviewer_ids,reviewers)
         result = editable_mr.save()
+        if note_ids != original_note_ids:
+            bot_handler.storage.put(ASSIGNMENT_NOTE_IDS_KEY, note_ids)
 
 
 handler_class = ReviewAssignerHandler
