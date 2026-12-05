@@ -295,13 +295,15 @@ class ReviewAssignerHandler:
             exclude = {self._bot_user_id} if self._bot_user_id is not None else set()
             # if message.get("sender_id") and message["sender_id"] != self._bot_user_id:
             #     exclude.add(message["sender_id"])
+            mr = next(x for x in mr_list_all if x.iid == mr_id)
+            exclude.add(mr.author_id)
+            
                 
             chosen = self._pick_two(members, exclude)
             if not chosen:
                 bot_handler.send_reply(message, secrets.choice(NOBODY_ELIGIBLE_REPLIES))
                 return
 
-            mr = next(x for x in mr_list_all if x.iid == mr_id)
             mentions = " ".join(f"@**{m["full_name"]}**" for m in chosen)
             names = [m["full_name"] for m in chosen]
             ps = secrets.choice(REVIEW_REPLIES)
