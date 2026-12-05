@@ -1,10 +1,12 @@
 from typing import Any, Dict, Optional, List, Set
 import random
+import secrets
 import logging
 import json
 import os
 from datetime import datetime
 import re
+from datetime import datetime, timedelta, timezone
 
 import zulip
 from zulip_bots.lib import AbstractBotHandler
@@ -17,6 +19,9 @@ __version__ = "2.0.0"
 
 logger = logging.getLogger(__name__)
 gl = gitlab.Gitlab.from_config("satlab", ["python-gitlab.cfg"])
+gl.auth()
+BOT_GITLAB_ID = gl.user.id
+ASSIGNMENT_NOTE_IDS_KEY = "assign_reviewer_note_ids"
 cfg_path = os.environ.get(
             "REVIEWERS_FILE",
             os.path.join(os.path.dirname(__file__), "reviewers.json"),
@@ -30,6 +35,7 @@ class ReviewAssignerHandler:
     
     group = None
     reviewer_names = None
+    special_reviewers = None
 
     def _load_config(self, stream_name):
         try:
@@ -59,32 +65,61 @@ class ReviewAssignerHandler:
 
         if reviewer_data is not None:
             self.reviewer_names = reviewer_data.get("members")
+            self.special_reviewers = reviewer_data.get("tags")
             self.group = gl.groups.get(reviewer_data.get("gitlab_group_id"), lazy=True)
 
 
     def _get_review_counts(self, bot_handler) -> Dict[int, int]:
-            """Retrieve review counts from persistent storage."""
-            try:
-                data = bot_handler.storage.get("review_counts")
-            except KeyError:
-                return {}
-            
-            return json.loads(data)
+        now = datetime.now(timezone.utc)
+        month_end = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        month_start = (month_end - timedelta(days=1)).replace(day=1)
 
-    def _save_review_counts(self, bot_handler, counts: Dict[int, int]) -> None:
-        data = json.dumps(counts)
-        bot_handler.storage.put("review_counts", data)
-    
-    def _get_last_reset_date(self, bot_handler) -> str:
-            """Retrieve last reset date from persistent storage."""
-            try:
-                data = bot_handler.storage.get("last_reset_date")
-            except KeyError:
-                return "01-1970"
-            return data
+        members_response = bot_handler._client.get_members()
+        if members_response["result"] != "success":
+            raise RuntimeError(
+                f"Failed to get Zulip members: {members_response.get('msg')}"
+            )
 
-    def _save_last_reset_date(self, bot_handler, date: str) -> None:
-        bot_handler.storage.put("last_reset_date", date)
+        users_by_name: Dict[str, List[int]] = {}
+        for member in members_response["members"]:
+            key = member["full_name"].casefold()
+            users_by_name.setdefault(key, []).append(member["user_id"])
+
+        counts: Dict[int, int] = {}
+        merge_requests = self.group.mergerequests.list(
+            state="all", scope="all", get_all=True
+        )
+
+        for summary in merge_requests:
+            project = gl.projects.get(summary.project_id, lazy=True)
+            mr = project.mergerequests.get(summary.iid, lazy=True)
+            approval_state = mr.approvals.get()
+
+            for approval in approval_state.approved_by:
+                approved_at_value = approval.get("approved_at")
+                if not approved_at_value:
+                    logger.warning("Approval on MR %s has no approved_at timestamp", mr.iid)
+                    continue
+
+                approved_at = datetime.fromisoformat(
+                    approved_at_value.replace("Z", "+00:00")
+                )
+                if not month_start <= approved_at < month_end:
+                    continue
+
+                name = approval["user"]["name"].casefold()
+                matching_ids = users_by_name.get(name, [])
+                if len(matching_ids) != 1:
+                    logger.warning(
+                        "Could not uniquely map GitLab approver %r to a Zulip user",
+                        approval["user"]["name"],
+                    )
+                    continue
+
+                zulip_user_id = matching_ids[0]
+                counts[zulip_user_id] = counts.get(zulip_user_id, 0) + 1
+
+        return counts
 
     def _gitlab_get_mr_list(self, return_open: bool, result_count: int=None):
         if result_count is None:
@@ -99,8 +134,7 @@ class ReviewAssignerHandler:
 
             • **@ReviewBot assign <link|id>** - picks two random reviewers for **link**
             • **@ReviewBot assign <link|id> @**<username1>** ...** - assigns reviewers for **link**
-            • **@ReviewBot reviewed <link|id>** - lets me know that you reviewed **link**
-            • **@ReviewBot leaderboard** - shows top reviewers (resets every month)
+            • **@ReviewBot leaderboard** - shows top reviewers from the last month
             • **@ReviewBot list** - lists active merge requests
             • **@ReviewBot list n** - lists **n** most recent active merge requests
                                             """
@@ -135,11 +169,11 @@ class ReviewAssignerHandler:
         can override it by setting the environment variable `REVIEWERS_FILE`.
         """
 
-        if reviewer_names is None:
+        if reviewer_names is None or len(reviewer_names) == 0:
             self._load_config(stream_name)
             reviewer_names = self.reviewer_names
 
-        if reviewer_names is None:
+        if reviewer_names is None or len(reviewer_names) == 0:
             logger.error("No member list for stream '%s' in %s", stream_name, cfg_path)
             return None
         
@@ -155,14 +189,28 @@ class ReviewAssignerHandler:
             logger.exception("Exception fetching stream subscribers")
             return None
 
-        print(reviewer_names)
-        return [usr for usr in all_members if usr["full_name"] in reviewer_names]
+        logger.debug(reviewer_names)
 
-    def _pick_two(self, members: List[Dict], exclude: Set[int]) -> List[int]:
+        special_reviewers = {tag:[usr["user_id"] for usr in all_members if usr["full_name"] in r] for tag,r in self.special_reviewers.items()}
+        return [usr for usr in all_members if usr["full_name"] in reviewer_names], special_reviewers
+
+    def _pick_two(self, members: List[Dict], exclude: Set[int], include: Set[int]) -> List[int]:
         candidates = [p for p in members if (p["user_id"] not in exclude)]
-        if len(candidates) < 2:
-            return candidates
-        return random.sample(candidates, 2)
+
+        if not include:
+            if len(candidates) < 2:
+                return candidates
+            return random.sample(candidates, 2)
+
+        required = [member for member in candidates if member["user_id"] in include]
+        if not required:
+            return []
+
+        first = random.choice(required)
+        remaining = [
+            member for member in candidates if member["user_id"] != first["user_id"]
+        ]
+        return [first, *random.sample(remaining, min(1, len(remaining)))]
 
     def handle_message(
         self, message: Dict[str, Any], bot_handler: AbstractBotHandler
@@ -181,63 +229,15 @@ class ReviewAssignerHandler:
         content_data = content.split(maxsplit=1)
         cmd = content_data[0].lower()
         client = bot_handler._client
-        last_reset_date = self._get_last_reset_date(bot_handler)
-        cur_date = datetime.now().strftime("%m-%Y")
-
-        if cur_date != last_reset_date:
-            self._save_review_counts(bot_handler, {})
-            self._save_last_reset_date(bot_handler, cur_date)
 
         # Make sure we know who we are
         self._init_identity(bot_handler)
         if not self._bot_full_name:
             bot_handler.send_reply(message, "I cannot identify myself - please check the logs.")
             return
-                
-        if os.path.exists("active_assignments.json"):
-            with open("active_assignments.json") as fh:
-                self.active_assignments = json.load(fh)
-
+        
         stream_name = message.get("display_recipient")
         self._load_config(stream_name)
-
-        mr_list_all = self._gitlab_get_mr_list(True)
-
-        # # ---------- REVIEW CONFIRMATION ----------
-        if cmd == "reviewed":
-        #     parent_id = message.get("reply_to")
-            if len(content_data) != 2:
-                bot_handler.send_reply(message, "Please provide a merge request link. Example:\n"
-                                            "`@**ReviewAssigner** reviewed <link>`")
-                return
-
-            mr_title = content_data[1]
-            mr_id = mr_title.split("/")[-1]
-            mr_ids_all =  [str(mr.iid) for mr in mr_list_all]
-
-            if mr_id in mr_ids_all:
-                sender_id = message.get("sender_id")
-                if sender_id:
-                    counts = self._get_review_counts(bot_handler)
-                    counts[str(sender_id)] = counts.get(str(sender_id), 0) + 1
-                    self._save_review_counts(bot_handler, counts)
-
-                    try:
-                        user = client.get_user_by_id(sender_id)
-                        name = user["user"]["full_name"] if user["result"] == "success" else f"User {sender_id}"
-                    except Exception:
-                        name = f"User {sender_id}"
-
-                    bot_handler.send_reply(
-                        message,
-                        f"✅ Thanks @**{name}** for reviewing [{mr_title.split("/")[-1]}]({mr_title})! "
-                        f"(You now have {counts[str(sender_id)]} review{'s' if counts[str(sender_id)] != 1 else ''})"
-                    )
-                else:
-                    bot_handler.send_reply(message, "Could not identify you, sorry")
-            else:
-                bot_handler.send_reply(message, random.choice(MR_NOT_FOUND_REPLIES))
-            return
 
         # ---------- LEADERBOARD ----------
         if cmd == "leaderboard":
@@ -256,14 +256,19 @@ class ReviewAssignerHandler:
             try:
                 mr_id = int(mr_title.split("/")[-1])
             except Exception as e:
-                bot_handler.send_reply(message, random.choice(MR_NOT_FOUND_REPLIES))
-                return
-            mr_ids_all =  [mr.iid for mr in mr_list_all]
-            if mr_id not in mr_ids_all:
-                bot_handler.send_reply(message, random.choice(MR_NOT_FOUND_REPLIES))
+                bot_handler.send_reply(message, secrets.choice(MR_NOT_FOUND_REPLIES))
                 return
 
-            requested_reviewers = re.findall(r"@\*\*(.+?)\*\*", payload[1])
+            mr_list_all = self._gitlab_get_mr_list(True)
+
+            mr_ids_all =  [mr.iid for mr in mr_list_all]
+            if mr_id not in mr_ids_all:
+                bot_handler.send_reply(message, secrets.choice(MR_NOT_FOUND_REPLIES))
+                return
+
+            requested_reviewers = []
+            if len(payload) > 1:
+                requested_reviewers = re.findall(r"@\*\*(.+?)\*\*", payload[1])
 
             # Get stream and topic where we were called
             stream_name = message.get("display_recipient")
@@ -272,11 +277,11 @@ class ReviewAssignerHandler:
                 return
 
             # Fetch subscribers of this stream
-            members = self._get_reviewers(client, stream_name, requested_reviewers)
+            members, special_members = self._get_reviewers(client, stream_name, requested_reviewers)
             if not members:
                 bot_handler.send_reply(
                     message,
-                    random.choice(NOBODY_ELIGIBLE_REPLIES)
+                    secrets.choice(NOBODY_ELIGIBLE_REPLIES)
                 )
                 return
 
@@ -284,19 +289,30 @@ class ReviewAssignerHandler:
             exclude = {self._bot_user_id} if self._bot_user_id is not None else set()
             # if message.get("sender_id") and message["sender_id"] != self._bot_user_id:
             #     exclude.add(message["sender_id"])
+            mr_summary = next(x for x in mr_list_all if x.iid == mr_id)
+            project = gl.projects.get(mr_summary.project_id, lazy=True)
+            mr = project.mergerequests.get(mr_summary.iid, lazy=True)
+
+            include = set()
+            for tag, r in special_members.items():
+                if tag in mr.labels:
+                    include.update(r)
+        
+            zulip_author = next((x for x in members if x["full_name"] == mr.author["name"]), None)
+            if zulip_author is not None:
+                exclude.add(zulip_author["user_id"])
                 
-            chosen = self._pick_two(members, exclude)
+            chosen = self._pick_two(members, exclude, include)
             if not chosen:
-                bot_handler.send_reply(message, random.choice(NOBODY_ELIGIBLE_REPLIES))
+                bot_handler.send_reply(message, secrets.choice(NOBODY_ELIGIBLE_REPLIES))
                 return
 
-            mr = next(x for x in mr_list_all if x.iid == mr_id)
             mentions = " ".join(f"@**{m["full_name"]}**" for m in chosen)
             names = [m["full_name"] for m in chosen]
-            ps = random.choice(REVIEW_REPLIES)
+            ps = secrets.choice(REVIEW_REPLIES)
             reply = f"Reviewers for [{mr.title}]({mr.web_url}): {mentions}\n*{ps}*"
 
-            self.update_mr_reviewers(mr, names)
+            self.update_mr_reviewers(mr, names, bot_handler)
 
             resp = bot_handler.send_reply(message, reply)
             return
@@ -305,8 +321,8 @@ class ReviewAssignerHandler:
             result_count = None
             if len(content_data) > 1 and content_data[1].isdigit():
                 result_count = content_data[1]
-                print(result_count)
-            print(result_count)
+                logger.debug(result_count)
+            logger.debug(result_count)
             self.send_active_merge_requests(message, bot_handler, result_count)
             return
 
@@ -332,29 +348,50 @@ class ReviewAssignerHandler:
                 name = f"User {user_id}"
             prefix = medals[rank-1] if rank <= 3 else f"{rank}."
             leaderboard_lines.append(f"{prefix} **{name}** - {count} review{'s' if count != 1 else ''}")
-        leaderboard_lines.append("")
-        leaderboard_lines.append("Reply `reviewed` to an assignment to count your review.")
         bot_handler.send_reply(message, "\n".join(leaderboard_lines))
 
-    def get_active_merge_requests(self) -> List[Dict[str, Any]]:
-        """Return a list of active merge request entries from in-memory cache or file.
+    def _get_assignment_note_ids(self, bot_handler) -> Dict[str, Optional[int]]:
+        try:
+            note_ids = bot_handler.storage.get(ASSIGNMENT_NOTE_IDS_KEY)
+        except KeyError:
+            return {}
+        if not isinstance(note_ids, dict):
+            raise TypeError("Assignment note ID cache must be a dictionary")
+        return note_ids
 
-        Each entry is a dict with keys: `mr_title`, `assigned`, `stream`, `topic`, `reviewed_by`.
-        """
-        if os.path.exists("active_assignments.json"):
+    def _find_assignment_note(
+        self, mr, note_ids: Dict[str, Optional[int]]
+    ) -> Optional[Any]:
+        cache_key = f"{mr.project_id}:{mr.iid}"
+        note_body_prefix = "ReviewBot: assigned "
+
+        if cache_key in note_ids:
+            note_id = note_ids[cache_key]
+            if note_id is None:
+                return None
             try:
-                with open("active_assignments.json", "r", encoding="utf-8") as fh:
-                    self.active_assignments = json.load(fh)
-            except Exception:
-                logger.exception("Failed to load active assignments from file")
+                note = mr.notes.get(note_id)
+            except gitlab.exceptions.GitlabGetError as error:
+                if error.response_code != 404:
+                    raise
+            else:
+                if (
+                    note.author["id"] == BOT_GITLAB_ID
+                    and note.body.startswith(note_body_prefix)
+                ):
+                    return note
+            note_ids.pop(cache_key, None)
 
-        entries: List[Dict[str, Any]] = []
-        for mr_title, data in self.active_assignments.items():
-            entry = {"mr_title": mr_title}
-            if isinstance(data, dict):
-                entry.update(data)
-            entries.append(entry)
-        return entries
+        assign_note = None
+        for note in mr.notes.list(get_all=True, activity_filter="only_comments"):
+            if (
+                note.author["id"] == BOT_GITLAB_ID
+                and note.body.startswith(note_body_prefix)
+            ):
+                assign_note = note
+
+        note_ids[cache_key] = assign_note.id if assign_note is not None else None
+        return assign_note
 
     def send_active_merge_requests(self, message, bot_handler, result_count: int = 5) -> None:
         """Send a human-readable list of active merge requests as a reply to `message`."""
@@ -365,27 +402,56 @@ class ReviewAssignerHandler:
             bot_handler.send_reply(message, "No active merge requests.")
             return
 
-        client = bot_handler._client
         lines = ["**Active Merge Requests**", ""]
+        note_ids = self._get_assignment_note_ids(bot_handler)
+        original_note_ids = note_ids.copy()
         for e in some_open_mrs:
-            assigned = e.reviewers
-            names = []
-            for user in assigned:
-                    names.append(user["name"])
+            project = gl.projects.get(e.project_id, lazy=True)
+            mr = project.mergerequests.get(e.iid, lazy=True)
+            assign_note = self._find_assignment_note(mr, note_ids)
+
+            if assign_note is None:
+                assigned = e.reviewers
+                names = []
+                for user in assigned:
+                        names.append(user["name"])
+            else:
+                names = assign_note.body[len("ReviewBot: assigned "):].split(",")
+
             name_str = ", ".join(names) if names else "(no reviewers)"
             lines.append(f"- [{e.title}]({e.web_url}): {name_str}")
 
+        if note_ids != original_note_ids:
+            bot_handler.storage.put(ASSIGNMENT_NOTE_IDS_KEY, note_ids)
+
         bot_handler.send_reply(message, "\n".join(lines))
 
-    def update_mr_reviewers(self, mr, reviewers: List[str]):
+    def update_mr_reviewers(self, mr, reviewers: List[str], bot_handler):
         pr = gl.projects.get(mr.project_id, lazy=True)
         editable_mr = pr.mergerequests.get(mr.iid, lazy=True)
+
+        note_body_prefix = 'ReviewBot: assigned '
+        note_body = note_body_prefix + ",".join(reviewers)
+        note_ids = self._get_assignment_note_ids(bot_handler)
+        original_note_ids = note_ids.copy()
+        assign_note = self._find_assignment_note(mr, note_ids)
+
+        if assign_note is None:
+            assign_note = mr.notes.create({'body': note_body})
+            note_ids[f"{mr.project_id}:{mr.iid}"] = assign_note.id
+        else:
+            assign_note.body = note_body
+            assign_note.save()
+
         reviewer_ids = []
         # TODO: cache ids
         for name in reviewers:
             reviewer_ids.append(gl.users.list(search=name, get_all=True)[0].id)
         editable_mr.reviewer_ids = reviewer_ids
+        logger.debug(reviewer_ids,reviewers)
         result = editable_mr.save()
+        if note_ids != original_note_ids:
+            bot_handler.storage.put(ASSIGNMENT_NOTE_IDS_KEY, note_ids)
 
 
 handler_class = ReviewAssignerHandler
